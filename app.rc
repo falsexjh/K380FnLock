@@ -1,0 +1,7 @@
+#include "resource.h"
+
+IDI_LOCK ICON "lock.ico"
+IDI_UNLOCK ICON "unlock.ico"
+IDI_UNKNOWN ICON "unknown.ico"
+
+1 24 "app.manifest"
