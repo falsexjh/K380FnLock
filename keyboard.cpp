@@ -113,6 +113,23 @@ Result DecodeState(unsigned char inversion) {
     return {inversion == 0 ? State::Locked : State::Unlocked};
 }
 
+Command PreferredCommand() {
+    wchar_t path[MAX_PATH]{};
+    if (!GetSettingsPath(path)) return Command::Status;
+    wchar_t mode[12]{};
+    GetPrivateProfileStringW(L"Keyboard", L"Mode", L"", mode, ARRAYSIZE(mode), path);
+    if (_wcsicmp(mode, L"lock") == 0) return Command::Enable;
+    if (_wcsicmp(mode, L"unlock") == 0) return Command::Disable;
+    return Command::Status;
+}
+
+bool SavePreference(State state) {
+    wchar_t path[MAX_PATH]{};
+    return GetSettingsPath(path, true) &&
+           WritePrivateProfileStringW(L"Keyboard", L"Mode",
+               state == State::Locked ? L"lock" : L"unlock", path) != FALSE;
+}
+
 Result Operate(HANDLE shortDevice, HANDLE longDevice, Command command) {
     Handle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     if (!event.value) return IoError(GetLastError());
@@ -286,13 +303,31 @@ bool IsK380Interface(const wchar_t* path) {
            HasText(path, L"vid_046d&pid_b342");
 }
 
+bool GetSettingsPath(wchar_t (&path)[MAX_PATH], bool createDirectory) {
+    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", path, ARRAYSIZE(path));
+    constexpr wchar_t folder[] = L"\\K380FnLock";
+    constexpr wchar_t file[] = L"\\settings.ini";
+    if (!length || length >= ARRAYSIZE(path) ||
+        length + ARRAYSIZE(folder) + ARRAYSIZE(file) - 1 > ARRAYSIZE(path)) return false;
+    lstrcpyW(path + length, folder);
+    if (createDirectory && !CreateDirectoryW(path, nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        return false;
+    }
+    lstrcpyW(path + length + ARRAYSIZE(folder) - 1, file);
+    return true;
+}
+
 Result RunKeyboardCommand(Command command) {
     Handle lock(CreateMutexW(nullptr, FALSE, L"Local\\K380FnLock.Keyboard.046DB342"));
     if (!lock.value) return IoError(GetLastError());
     const DWORD wait = WaitForSingleObject(lock.value, 3500);
     if (wait == WAIT_TIMEOUT) return {State::Unknown, Error::Busy};
     if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) return IoError(GetLastError());
-    const Result result = FindAndOperate(command);
+    const bool save = command != Command::Status && command != Command::Restore;
+    Result result = FindAndOperate(command == Command::Restore ? PreferredCommand() : command);
+    if (save && result.error == Error::None && result.state != State::Unknown) {
+        result.preferenceSaveFailed = !SavePreference(result.state);
+    }
     ReleaseMutex(lock.value);
     return result;
 }

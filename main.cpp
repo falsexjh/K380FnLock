@@ -1,3 +1,4 @@
+#include "bluetooth.h"
 #include "keyboard.h"
 #include "resource.h"
 
@@ -21,7 +22,8 @@ constexpr wchar_t kRunValue[] = L"K380FnLock";
 constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT kTaskDone = WM_APP + 2;
 constexpr UINT kRefreshMessage = WM_APP + 3;
-constexpr UINT_PTR kRefreshTimer = 1;
+constexpr UINT_PTR kRestoreTimer = 1;
+constexpr unsigned int kRestoreRetryLimit = 2;
 constexpr int kHotkeyId = 1;
 constexpr UINT kStartupMenu = 1;
 constexpr UINT kLockMenu = 2;
@@ -72,10 +74,7 @@ bool ParseKey(wchar_t* name, UINT& key) {
 
 bool ReadHotkey(Hotkey& hotkey) {
     wchar_t path[MAX_PATH]{};
-    DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", path, ARRAYSIZE(path));
-    constexpr wchar_t suffix[] = L"\\K380FnLock\\settings.ini";
-    if (length == 0 || length + ARRAYSIZE(suffix) > ARRAYSIZE(path)) return true;
-    lstrcpyW(path + length, suffix);
+    if (!GetSettingsPath(path)) return true;
 
     wchar_t modifiers[32]{};
     wchar_t key[16]{};
@@ -154,6 +153,7 @@ struct App {
     HINSTANCE instance;
     HWND window = nullptr;
     HDEVNOTIFY notification = nullptr;
+    BluetoothWatch bluetooth;
     HANDLE worker = nullptr;
     Task task;
     Result current;
@@ -167,7 +167,11 @@ struct App {
     bool menuOpen = false;
     bool suspended = false;
     bool refreshPending = false;
+    bool restorePending = false;
     bool staleTask = false;
+    ULONGLONG restoreDue = 0;
+    ULONGLONG lastQuery = 0;
+    unsigned int restoreRetries = 0;
     unsigned int togglesPending = 0;
 
     NOTIFYICONDATAW IconData() const {
@@ -206,11 +210,20 @@ struct App {
     }
 
     void StartNext() {
-        if (worker || suspended || (togglesPending == 0 && !refreshPending)) return;
-        const Command command = togglesPending ? Command::Toggle : Command::Status;
-        if (togglesPending) --togglesPending;
+        if (worker || suspended) return;
+        Command command = Command::Status;
+        if (togglesPending) {
+            --togglesPending;
+            command = Command::Toggle;
+        } else if (restorePending) {
+            restorePending = false;
+            command = Command::Restore;
+        } else if (!refreshPending || restoreDue) {
+            return;
+        }
         refreshPending = false;
         staleTask = false;
+        lastQuery = GetTickCount64();
         task = {window, command, {}};
         worker = CreateThread(nullptr, 0, RunTask, &task, 0, nullptr);
         if (!worker && command == Command::Toggle) Notify(L"无法启动 K380 操作。", NIIF_WARNING);
@@ -227,9 +240,18 @@ struct App {
             if (task.command == Command::Toggle) {
                 if (current.error != Error::None) {
                     Notify(ErrorMessage(current.error), NIIF_WARNING);
+                } else if (current.preferenceSaveFailed) {
+                    Notify(L"已切换。无法保存重连时使用的模式。", NIIF_WARNING);
                 } else {
                     Notify(current.state == State::Locked ? L"lock · 标准功能键" : L"unlock · 多媒体键");
                 }
+            } else if (task.command == Command::Restore && restoreRetries &&
+                       (current.error == Error::NotFound || current.error == Error::Timeout ||
+                        current.error == Error::Busy || current.error == Error::Transport ||
+                        current.error == Error::Mismatch)) {
+                const UINT delay = restoreRetries == kRestoreRetryLimit ? 800 : 1500;
+                --restoreRetries;
+                ScheduleRestore(delay);
             }
         } else if (task.command == Command::Toggle && !suspended) {
             Notify(L"设备连接已变化，正在重新读取状态。", NIIF_WARNING);
@@ -243,17 +265,56 @@ struct App {
         StartNext();
     }
 
-    void RefreshSoon(UINT delay, bool invalidate) {
-        if (invalidate) {
-            staleTask = true;
-            current = {State::Unknown, Error::NotFound};
-            if (added) UpdateIcon();
-        }
+    void RequestStatus() {
         if (suspended) return;
-        if (!SetTimer(window, kRefreshTimer, delay, nullptr)) {
-            refreshPending = true;
+        refreshPending = true;
+        StartNext();
+    }
+
+    void CheckOnHover() {
+        if (!worker && !restoreDue && !restorePending && GetTickCount64() - lastQuery >= 3000) {
+            RequestStatus();
+        }
+    }
+
+    void ScheduleRestore(UINT delay) {
+        if (SetTimer(window, kRestoreTimer, delay, nullptr)) {
+            restoreDue = GetTickCount64() + delay;
+        } else {
+            restoreDue = 0;
+            restorePending = true;
             StartNext();
         }
+    }
+
+    void CancelRestore() {
+        if (restoreDue) KillTimer(window, kRestoreTimer);
+        restoreDue = 0;
+        restorePending = false;
+        restoreRetries = 0;
+    }
+
+    void RestoreTimerFired() {
+        if (!restoreDue || GetTickCount64() < restoreDue) return;
+        KillTimer(window, kRestoreTimer);
+        restoreDue = 0;
+        restorePending = true;
+        StartNext();
+    }
+
+    void ConnectionChanged(bool connected) {
+        if (suspended) return;
+        CancelRestore();
+        staleTask = worker != nullptr;
+        refreshPending = false;
+        current = {State::Unknown, connected ? Error::None : Error::NotFound};
+        if (added) UpdateIcon();
+        if (!connected) {
+            togglesPending = 0;
+            return;
+        }
+        restoreRetries = kRestoreRetryLimit;
+        ScheduleRestore(550);
     }
 
     void ShowMenu(bool keyboard) {
@@ -303,6 +364,7 @@ struct App {
         filter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
         HidD_GetHidGuid(&filter.dbcc_classguid);
         notification = RegisterDeviceNotificationW(window, &filter, DEVICE_NOTIFY_WINDOW_HANDLE);
+        bluetooth.Start(window);
 
         Hotkey hotkey;
         if (!ReadHotkey(hotkey)) {
@@ -314,11 +376,12 @@ struct App {
                                               hotkey.key) != FALSE;
             if (!hotkeyRegistered) Notify(L"快捷键注册失败。仍可从托盘切换。", NIIF_WARNING);
         }
-        refreshPending = true;
-        StartNext();
+        ConnectionChanged(true);
     }
 
     void Stop() {
+        CancelRestore();
+        bluetooth.Stop();
         if (hotkeyRegistered) UnregisterHotKey(window, kHotkeyId);
         if (notification) UnregisterDeviceNotification(notification);
         if (added) {
@@ -355,7 +418,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     case kTrayMessage: {
         const UINT action = LOWORD(lParam);
-        if (action == WM_LBUTTONUP || action == WM_CONTEXTMENU ||
+        if (action == WM_MOUSEMOVE || action == NIN_POPUPOPEN) {
+            app->CheckOnHover();
+        } else if (action == WM_LBUTTONUP || action == WM_CONTEXTMENU ||
             (!app->version4 && action == WM_RBUTTONUP) || action == NIN_KEYSELECT) {
             app->ShowMenu(action == NIN_KEYSELECT || (action == WM_CONTEXTMENU && wParam == static_cast<WPARAM>(-1)));
         }
@@ -368,33 +433,40 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         app->FinishTask();
         return 0;
     case kRefreshMessage:
-        app->RefreshSoon(150, false);
+        app->RequestStatus();
         return 0;
     case WM_TIMER:
-        if (wParam == kRefreshTimer) {
-            KillTimer(window, kRefreshTimer);
-            app->refreshPending = true;
-            app->StartNext();
-        }
+        if (wParam == kRestoreTimer) app->RestoreTimerFired();
         return 0;
     case WM_DEVICECHANGE:
-        if ((wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVICEREMOVECOMPLETE) && lParam) {
+        if (wParam == DBT_CUSTOMEVENT) {
+            const BluetoothEvent event = app->bluetooth.GetKeyboardEvent(lParam);
+            if (event != BluetoothEvent::None) app->ConnectionChanged(event == BluetoothEvent::Connected);
+        } else if ((wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVICEREMOVECOMPLETE) && lParam) {
             const auto* device = reinterpret_cast<const DEV_BROADCAST_DEVICEINTERFACE_W*>(lParam);
-            if (device->dbcc_devicetype == DBT_DEVTYP_DEVICEINTERFACE && IsK380Interface(device->dbcc_name)) {
-                app->RefreshSoon(400, wParam == DBT_DEVICEREMOVECOMPLETE);
+            if (device->dbcc_devicetype == DBT_DEVTYP_DEVICEINTERFACE) {
+                if (IsK380Interface(device->dbcc_name)) {
+                    app->ConnectionChanged(wParam == DBT_DEVICEARRIVAL);
+                } else if (app->bluetooth.IsRadioInterface(device->dbcc_classguid)) {
+                    app->bluetooth.RefreshRadios(window);
+                    if (wParam == DBT_DEVICEARRIVAL) app->ConnectionChanged(true);
+                }
             }
         }
         return TRUE;
     case WM_POWERBROADCAST:
         if (wParam == PBT_APMSUSPEND) {
             app->suspended = true;
+            app->CancelRestore();
             app->staleTask = true;
             app->togglesPending = 0;
+            app->refreshPending = false;
             app->current = {};
             if (app->added) app->UpdateIcon();
         } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
             app->suspended = false;
-            app->RefreshSoon(1000, false);
+            app->bluetooth.RefreshRadios(window);
+            app->ConnectionChanged(true);
         }
         return TRUE;
     case WM_DESTROY:
@@ -453,6 +525,9 @@ int RunCli(int argc, wchar_t** argv) {
     }
     if (result.error == Error::None) {
         Print(STD_OUTPUT_HANDLE, result.state == State::Locked ? "lock\r\n" : "unlock\r\n");
+        if (result.preferenceSaveFailed) {
+            Print(STD_ERROR_HANDLE, "Fn Lock changed, but the reconnect preference could not be saved.\r\n");
+        }
         return 0;
     }
 
